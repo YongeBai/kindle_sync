@@ -9,6 +9,7 @@ import re
 import sys
 import time
 import logging
+import json
 from pathlib import Path
 from datetime import datetime
 from dataclasses import dataclass, field
@@ -50,6 +51,27 @@ SIMPLENOTE_PASSWORD = os.getenv("SIMPLENOTE_PASSWORD")
 
 # Tag for synced notes
 KINDLE_TAG = "kindle-highlights"
+CACHE_FILE = Path(__file__).parent / ".sync_cache.json"
+
+
+def load_cache() -> dict:
+    """Load the sync cache from disk."""
+    if CACHE_FILE.exists():
+        try:
+            with open(CACHE_FILE, "r") as f:
+                return json.load(f)
+        except Exception as e:
+            logger.warning(f"Failed to load cache: {e}")
+    return {}
+
+
+def save_cache(cache: dict) -> None:
+    """Save the sync cache to disk."""
+    try:
+        with open(CACHE_FILE, "w") as f:
+            json.dump(cache, f, indent=2)
+    except Exception as e:
+        logger.warning(f"Failed to save cache: {e}")
 
 
 @dataclass
@@ -342,10 +364,33 @@ def sync_to_simplenote(books: dict[str, Book]) -> None:
         )
         sys.exit(1)
 
+    # Load cache
+    cache = load_cache()
+
+    # Filter books that actually need syncing
+    books_to_sync = {}
+    for key, book in books.items():
+        current_count = len(book.clippings)
+        if current_count == 0:
+            continue
+
+        cached_count = cache.get(key, 0)
+        if current_count > cached_count:
+            books_to_sync[key] = book
+        else:
+            logger.debug(f"Skipping {book.title} - no new clippings")
+
+    if not books_to_sync:
+        logger.info("All books are up to date. Nothing to sync.")
+        return
+
+    logger.info(f"Syncing {len(books_to_sync)} books with new clippings...")
+
     logger.info("Connecting to Simplenote...")
     sn = simplenote.Simplenote(SIMPLENOTE_USER, SIMPLENOTE_PASSWORD)
 
     # Fetch all notes to catch untagged Kindle notes
+    # (Still needed for title-matching, but we only do this once)
     logger.info("Fetching all notes for duplicate detection...")
     all_notes, status = sn.get_note_list(data=True)
 
@@ -358,26 +403,17 @@ def sync_to_simplenote(books: dict[str, Book]) -> None:
     # Filter and process notes: fetch content, identify Kindle notes
     kindle_notes = []
     for note in all_notes:
-        # Quick check: if note has Kindle tag, we know it's a Kindle note
-        # but we still need content to extract title
         tags = note.get("tags", [])
         has_kindle_tag = KINDLE_TAG in tags
 
-        # Fetch full content if missing (needed for title extraction)
         full_note = fetch_note_content(sn, note)
         if not full_note:
             continue
 
-        # Check if this is a Kindle note (by tag or content markers)
         if has_kindle_tag or is_kindle_note(full_note):
             kindle_notes.append(full_note)
 
-    logger.info(
-        f"Identified {len(kindle_notes)} Kindle notes (tagged or content-matched)"
-    )
-
     # Build a map of existing notes by normalized title
-    # Key: normalized title, Value: list of matching notes
     existing_map: dict[str, list[dict]] = {}
     for note in kindle_notes:
         title = extract_note_title(note.get("content", ""))
@@ -390,66 +426,48 @@ def sync_to_simplenote(books: dict[str, Book]) -> None:
     stats = {"updated": 0, "created": 0, "errors": 0}
 
     # Sync each book
-    for book_key, book in books.items():
-        if not book.clippings:
-            continue
-
+    for book_key, book in books_to_sync.items():
         logger.info(f"Syncing: {book.title} ({len(book.clippings)} clippings)")
 
         note_content = book.format_note()
         normalized_title = normalize_title(book.title)
 
-        # Find matching notes
         matching_notes = existing_map.get(normalized_title, [])
 
         if matching_notes:
-            if len(matching_notes) > 1:
-                logger.warning(
-                    f"  Found {len(matching_notes)} existing notes matching '{book.title}'"
-                )
-
-            # Score and select best match
             scored_notes = [
                 (score_kindle_note(note, book), note) for note in matching_notes
             ]
-            scored_notes.sort(key=lambda x: x[0], reverse=True)  # Highest score first
+            scored_notes.sort(key=lambda x: x[0], reverse=True)
 
             best_match = scored_notes[0][1]
-            best_score = scored_notes[0][0]
-
-            if len(matching_notes) > 1:
-                logger.info(
-                    f"  Selected note with highest score ({best_score}) from {len(matching_notes)} matches"
-                )
-
-            # Update existing note
             best_match["content"] = note_content
-            best_match["tags"] = [KINDLE_TAG]  # Ensure tag is set
+            best_match["tags"] = [KINDLE_TAG]
 
             result, status = sn.update_note(best_match)
             if status == 0:
                 logger.info(f"  ✓ Updated: {book.title}")
                 stats["updated"] += 1
+                cache[book_key] = len(book.clippings)  # Update cache
             else:
                 logger.error(f"  ✗ Failed to update: {book.title} - {result}")
                 stats["errors"] += 1
         else:
-            # No existing note found - create new
-            logger.info(
-                f"  No existing note found, creating new note for: {book.title}"
-            )
             new_note = {"content": note_content, "tags": [KINDLE_TAG]}
-
             result, status = sn.add_note(new_note)
             if status == 0:
                 logger.info(f"  ✓ Created: {book.title}")
                 stats["created"] += 1
+                cache[book_key] = len(book.clippings)  # Update cache
             else:
                 logger.error(f"  ✗ Failed to create: {book.title} - {result}")
                 stats["errors"] += 1
 
         # Small delay to avoid rate limiting
         time.sleep(0.5)
+
+    # Save cache at the end
+    save_cache(cache)
 
     # Summary
     logger.info("=" * 50)
