@@ -1,0 +1,19 @@
+[Unit]
+Description=Kindle to Simplenote Sync
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Set USER environment variable - replace %i with your username when enabling
+# Or use as template: systemctl enable kindle-sync@yourusername.service
+Environment="USER=%i"
+# Wait for Kindle to mount
+ExecStartPre=/bin/sleep 5
+ExecStart=/home/%i/kindle_sync/.venv/bin/python /home/%i/kindle_sync/kindle_sync.py
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+

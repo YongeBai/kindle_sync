@@ -1,0 +1,7 @@
+# udev rule to trigger Kindle sync when Kindle is connected
+# Copy this file to /etc/udev/rules.d/99-kindle.rules
+# Then run: sudo udevadm control --reload-rules
+
+# Kindle Paperwhite / Kindle devices (Amazon vendor ID: 1949)
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="1949", TAG+="systemd", ENV{SYSTEMD_WANTS}="kindle-sync@yongebai.service"
+
